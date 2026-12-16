@@ -11,7 +11,7 @@ import pathlib
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
-from parse import parse  # noqa: E402
+from parse import parse, parse_section  # noqa: E402
 
 
 SAMPLE = """\
@@ -39,6 +39,46 @@ foo_bar_invalid
 2001:db8::/32
 2001:db8::1
 """
+
+
+SECTIONED = """\
+## Servicios
+
+### Seccion A
+
+#### Uno
+
+5.182.215.0/25
+
+#### Dos
+
+159.60.190.0/24
+
+### Seccion B
+
+159.60.254.0/24
+"""
+
+
+def rejects(text: str, heading: str, subsections: tuple[str, ...] = ()) -> bool:
+    try:
+        parse_section(text, heading, subsections)
+    except ValueError:
+        return True
+    return False
+
+
+def run_sections() -> None:
+    assert parse_section(SECTIONED, "Seccion A", ("Uno", "Dos")) == {
+        "5.182.215.0/25",
+        "159.60.190.0/24",
+    }
+    assert parse_section(SECTIONED, "Seccion B") == {"159.60.254.0/24"}
+    assert rejects(SECTIONED, "No existe"), "seccion ausente aceptada"
+    truncated = SECTIONED.replace("#### Dos", "### Dos")
+    assert rejects(truncated, "Seccion A", ("Uno", "Dos")), "seccion truncada aceptada"
+    for bad in ("texto suelto", "0.0.0.0/0", "10.0.0.0/24", "2001:db8::/32"):
+        assert rejects(SECTIONED.replace("159.60.254.0/24", bad), "Seccion B"), bad
 
 
 def run() -> None:
@@ -77,4 +117,5 @@ def run() -> None:
 
 
 if __name__ == "__main__":
+    run_sections()
     run()
