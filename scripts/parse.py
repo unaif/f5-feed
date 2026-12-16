@@ -30,7 +30,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 
-URL = "https://docs.cloud.f5.com/docs-v2/downloads/platform/reference/network-cloud-ref/ips-domains.txt"
+URL = "https://docs.f5.com/distributed-cloud/reference/network-cloud-ref/ips-domains.txt"
 OUT = pathlib.Path("docs")
 USER_AGENT = "f5-feed-sync/1.0"
 TIMEOUT = 30
