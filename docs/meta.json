@@ -1,6 +1,6 @@
 {
   "source": "https://docs.f5.com/distributed-cloud/reference/network-cloud-ref/ips-domains.txt",
-  "fetched_at": "2026-12-16T04:52:23+00:00",
+  "fetched_at": "2026-12-16T05:18:16+00:00",
   "counts": {
     "ipv4_hosts": 53,
     "ipv4_cidrs": 115,
@@ -9,6 +9,20 @@
     "ipv6_cidrs": 0,
     "fqdns": 72,
     "wildcards": 7,
-    "fqdn_total": 79
+    "fqdn_total": 79,
+    "ipv4_re": 42,
+    "ipv4_cdn": 8
+  },
+  "sections": {
+    "f5_ipv4_re.txt": {
+      "section": "Public IPv4 subnet ranges for F5 regional edges",
+      "entries": 42,
+      "addresses": 9472
+    },
+    "f5_ipv4_cdn.txt": {
+      "section": "Public IPv4 subnet ranges for F5 content distribution network services",
+      "entries": 8,
+      "addresses": 2048
+    }
   }
 }
