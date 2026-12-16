@@ -18,19 +18,29 @@ Salida en docs/:
     f5_wildcards.txt         # solo wildcards (*.dominio.tld)
     f5_ipv4_re.txt           # solo la sección Regional Edges de la fuente
     f5_ipv4_cdn.txt          # solo la sección CDN de la fuente
-    meta.json                # timestamp y conteos del último sync
+    meta.json                # conteos y fecha del último cambio publicado
+
+Códigos de salida:
+    0  todo publicado
+    2  no se publica nada (fuente rota o red demasiado ancha)
+    3  publicados los ficheros principales, pero no RE y/o CDN (se conservan
+       los últimos válidos)
+
+Variable de entorno ACCEPT_CHANGES=true: salta, solo en RE/CDN, la guarda de
+entradas desaparecidas. Para usar a mano tras comprobar la fuente de F5.
 """
 from __future__ import annotations
 
 import ipaddress
 import json
+import os
 import pathlib
 import re
 import sys
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 URL = "https://docs.f5.com/distributed-cloud/reference/network-cloud-ref/ips-domains.txt"
 OUT = pathlib.Path("docs")
@@ -46,14 +56,15 @@ MIN_IPV4_ENTRIES = 50
 MIN_FQDN_ENTRIES = 20
 
 # Ficheros por sección de la fuente oficial. Si una sección no aparece o su
-# contenido no cuadra, se aborta sin escribir nada.
+# contenido no cuadra, ese fichero no se toca; los principales sí se publican.
 SECTIONS = {
     "f5_ipv4_re.txt": {
         "key": "ipv4_re",
         "heading": "Public IPv4 subnet ranges for F5 regional edges",
         "subsections": ("REs in the Americas", "REs in Europe", "REs in Asia"),
-        "min": 20,
+        "min": 30,
         "max": 100,
+        "max_addresses": 20_000,
     },
     "f5_ipv4_cdn.txt": {
         "key": "ipv4_cdn",
@@ -64,6 +75,17 @@ SECTIONS = {
     },
 }
 MIN_SECTION_PREFIXLEN = 16
+
+# Ninguna entrada IPv4 publicada puede ser más ancha que /8 (excluye 0.0.0.0/0).
+MIN_PUBLIC_PREFIXLEN = 8
+
+# Fracción máxima de entradas ya publicadas que puede desaparecer en RE/CDN.
+MAX_REMOVED_RATIO = 0.10
+
+# Sin commits durante 60 días GitHub desactiva el cron de un repo público.
+KEEPALIVE_DAYS = 30
+
+EXIT_PARTIAL = 3
 
 HEADING_RE = re.compile(r"^(#+)\s*(.*)$")
 
@@ -189,13 +211,79 @@ def count_addresses(items: set[str]) -> int:
     return sum(net.num_addresses for net in ipaddress.collapse_addresses(nets))
 
 
-def write_lines(path: pathlib.Path, items: set[str]) -> None:
-    """Escribe un set ordenado, una entrada por línea, con LF final."""
+def read_lines(path: pathlib.Path) -> set[str]:
+    """Entradas ya publicadas en un fichero (vacío si no existe)."""
+    if not path.exists():
+        return set()
+    return {line for line in path.read_text(encoding="utf-8").splitlines() if line}
+
+
+def write_lines(path: pathlib.Path, items: set[str]) -> bool:
+    """Escribe un set ordenado, una entrada por línea, con LF final.
+
+    Devuelve True si el contenido ha cambiado.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     content = "\n".join(sorted(items))
     if content:
         content += "\n"
-    path.write_text(content, encoding="utf-8")
+    data = content.encode("utf-8")
+    if path.exists() and path.read_bytes() == data:
+        return False
+    path.write_bytes(data)
+    return True
+
+
+def check_section(
+    text: str, name: str, accept_changes: bool
+) -> tuple[set[str], bool]:
+    """
+    Valida una sección contra sus límites y contra lo ya publicado.
+
+    Devuelve las redes y si se ha usado la aceptación manual. Lanza ValueError
+    si el fichero no debe actualizarse.
+    """
+    spec = SECTIONS[name]
+    nets = parse_section(text, spec["heading"], spec["subsections"])
+    if not spec["min"] <= len(nets) <= spec["max"]:
+        raise ValueError(
+            f"{len(nets)} entradas, esperadas entre {spec['min']} y {spec['max']}"
+        )
+    limit = spec.get("max_addresses")
+    if limit and count_addresses(nets) > limit:
+        raise ValueError(f"{count_addresses(nets)} direcciones, máximo {limit}")
+
+    published = read_lines(OUT / name)
+    removed = published - nets
+    if len(removed) <= MAX_REMOVED_RATIO * len(published):
+        return nets, False
+    if accept_changes:
+        return nets, True
+    raise ValueError(
+        f"desaparecen {len(removed)} de {len(published)} entradas publicadas "
+        f"({', '.join(sorted(removed)[:5])}...). Si F5 lo ha cambiado de verdad, "
+        "lanzar el workflow a mano con accept_changes"
+    )
+
+
+def load_meta() -> dict:
+    try:
+        meta = json.loads((OUT / "meta.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return meta if isinstance(meta, dict) else {}
+
+
+def needs_meta_update(old: dict, new: dict, now: datetime) -> bool:
+    """True si cambia algo aparte de la fecha, o toca el commit de vida."""
+    strip = lambda meta: {k: v for k, v in meta.items() if k != "fetched_at"}
+    if strip(old) != strip(new):
+        return True
+    try:
+        last = datetime.fromisoformat(old["fetched_at"])
+        return now - last >= timedelta(days=KEEPALIVE_DAYS)
+    except (KeyError, TypeError, ValueError):
+        return True
 
 
 def main() -> int:
@@ -221,39 +309,64 @@ def main() -> int:
             file=sys.stderr,
         )
         return 2
+    too_wide = sorted(
+        net
+        for net in ipv4_all
+        if ipaddress.ip_network(net).prefixlen < MIN_PUBLIC_PREFIXLEN
+    )
+    if too_wide:
+        print(
+            f"ERROR: redes más anchas que /{MIN_PUBLIC_PREFIXLEN}: {too_wide}; "
+            "no se publica nada",
+            file=sys.stderr,
+        )
+        return 2
 
+    accept_changes = os.environ.get("ACCEPT_CHANGES") == "true"
     sections: dict[str, set[str]] = {}
-    for name, spec in SECTIONS.items():
+    failed: list[str] = []
+    accepted: list[str] = []
+    for name in SECTIONS:
         try:
-            nets = parse_section(text, spec["heading"], spec["subsections"])
-        except ValueError as e:
+            nets, used_accept = check_section(text, name, accept_changes)
+        except Exception as e:  # nada de RE/CDN puede frenar los principales
             print(f"ERROR: {name}: {e}", file=sys.stderr)
-            return 2
-        if not spec["min"] <= len(nets) <= spec["max"]:
-            print(
-                f"ERROR: {name}: {len(nets)} entradas, "
-                f"esperadas entre {spec['min']} y {spec['max']}",
-                file=sys.stderr,
-            )
-            return 2
+            failed.append(name)
+            continue
         sections[name] = nets
+        if used_accept:
+            accepted.append(name)
 
-    write_lines(OUT / "f5_ipv4_hosts.txt", parsed["ipv4_hosts"])
-    write_lines(OUT / "f5_ipv4_cidrs.txt", parsed["ipv4_cidrs"])
-    write_lines(OUT / "f5_fqdns_only.txt", parsed["fqdns"])
-    write_lines(OUT / "f5_wildcards.txt", parsed["wildcards"])
-    write_lines(OUT / "f5_ipv4.txt", ipv4_all)
-    write_lines(OUT / "f5_fqdns.txt", fqdn_all)
+    changed = False
+    for name, items in (
+        ("f5_ipv4_hosts.txt", parsed["ipv4_hosts"]),
+        ("f5_ipv4_cidrs.txt", parsed["ipv4_cidrs"]),
+        ("f5_fqdns_only.txt", parsed["fqdns"]),
+        ("f5_wildcards.txt", parsed["wildcards"]),
+        ("f5_ipv4.txt", ipv4_all),
+        ("f5_fqdns.txt", fqdn_all),
+    ):
+        changed |= write_lines(OUT / name, items)
 
     if parsed["ipv6_hosts"] or parsed["ipv6_cidrs"]:
-        write_lines(OUT / "f5_ipv6.txt", parsed["ipv6_hosts"] | parsed["ipv6_cidrs"])
+        changed |= write_lines(
+            OUT / "f5_ipv6.txt", parsed["ipv6_hosts"] | parsed["ipv6_cidrs"]
+        )
 
     for name, nets in sections.items():
-        write_lines(OUT / name, nets)
+        changed |= write_lines(OUT / name, nets)
 
+    # meta.json describe lo publicado: si una sección falla, el fichero retenido.
+    published = {
+        name: sections.get(name, read_lines(OUT / name))
+        for name in SECTIONS
+        if name in sections or (OUT / name).exists()
+    }
+    now = datetime.now(timezone.utc)
+    old = load_meta()
     meta = {
         "source": URL,
-        "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "fetched_at": now.isoformat(timespec="seconds"),
         "counts": {
             "ipv4_hosts": len(parsed["ipv4_hosts"]),
             "ipv4_cidrs": len(parsed["ipv4_cidrs"]),
@@ -263,20 +376,35 @@ def main() -> int:
             "fqdns": len(parsed["fqdns"]),
             "wildcards": len(parsed["wildcards"]),
             "fqdn_total": len(fqdn_all),
-            **{SECTIONS[n]["key"]: len(nets) for n, nets in sections.items()},
+            **{SECTIONS[n]["key"]: len(nets) for n, nets in published.items()},
         },
         "sections": {
             name: {
                 "section": SECTIONS[name]["heading"],
                 "entries": len(nets),
                 "addresses": count_addresses(nets),
+                **({"stale": True} if name in failed else {}),
             }
-            for name, nets in sections.items()
+            for name, nets in published.items()
         },
     }
-    (OUT / "meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    if accepted:
+        meta["last_accepted_changes"] = {
+            "at": now.isoformat(timespec="seconds"),
+            "files": accepted,
+        }
+    elif "last_accepted_changes" in old:
+        meta["last_accepted_changes"] = old["last_accepted_changes"]
+
+    if changed or needs_meta_update(old, meta, now):
+        (OUT / "meta.json").write_text(
+            json.dumps(meta, indent=2) + "\n", encoding="utf-8"
+        )
 
     print(f"OK ipv4:{len(ipv4_all)} fqdn:{len(fqdn_all)}")
+    if failed:
+        print(f"ERROR: no actualizados: {', '.join(failed)}", file=sys.stderr)
+        return EXIT_PARTIAL
     return 0
 
 

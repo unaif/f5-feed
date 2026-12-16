@@ -4,15 +4,22 @@ on:
   schedule:
     # Cada hora al minuto :17 para evitar la avalancha de los :00
     - cron: '17 * * * *'
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      accept_changes:
+        description: 'Aceptar bajas >10 % en RE/CDN (solo tras comprobar la fuente de F5)'
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
       - 'scripts/parse.py'
+      - 'scripts/test_parse.py'
       - '.github/workflows/sync.yml'
 
 permissions:
   contents: write
+  issues: write
 
 concurrency:
   group: sync-feed
@@ -24,14 +31,30 @@ jobs:
     timeout-minutes: 5
 
     steps:
+      # Punta de la rama, no el SHA del evento: un run en cola no debe partir
+      # de datos anteriores a los que publicó el run previo.
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 20
 
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
+      - name: Run tests
+        run: python3 scripts/test_parse.py
+
+      # rc=3: principales correctos, RE/CDN no. Se publican y el run acaba en rojo.
       - name: Run parser
-        run: python3 scripts/parse.py
+        id: parse
+        env:
+          ACCEPT_CHANGES: ${{ inputs.accept_changes }}
+        run: |
+          rc=0
+          python3 scripts/parse.py || rc=$?
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then exit "$rc"; fi
 
       - name: Commit if changed
         run: |
@@ -40,7 +63,45 @@ jobs:
           git add docs/
           if git diff --cached --quiet; then
             echo "Sin cambios"
+            exit 0
+          fi
+          git commit -m "chore: update F5 feed $(date -u +%FT%TZ)"
+          for attempt in 1 2 3; do
+            if git pull --rebase origin "$GITHUB_REF_NAME" && git push origin "HEAD:$GITHUB_REF_NAME"; then
+              exit 0
+            fi
+            git rebase --abort 2>/dev/null || true
+            echo "Push fallido (intento $attempt de 3)"
+            sleep $((attempt * 5))
+          done
+          exit 1
+
+      - name: Fail if RE/CDN were not updated
+        if: steps.parse.outputs.rc == '3'
+        run: |
+          echo "::error::f5_ipv4_re.txt y/o f5_ipv4_cdn.txt no actualizados (ver paso Run parser)"
+          exit 1
+
+      # Una sola issue abierta por rama; como mucho un comentario al día.
+      - name: Alert on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PARSE_RC: ${{ steps.parse.outputs.rc }}
+        run: |
+          title="F5 feed sync FAILED ($GITHUB_REF_NAME)"
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          body="Sync fallido (parser rc=${PARSE_RC:-n/a}; 3 = solo RE/CDN sin actualizar). Run: $run_url"
+          number=$(gh issue list --state open --limit 100 --json number,title \
+            --jq "map(select(.title == \"$title\")) | .[0].number // empty")
+          if [ -z "$number" ]; then
+            gh issue create --title "$title" --body "$body"
+            exit 0
+          fi
+          updated=$(gh issue view "$number" --json updatedAt --jq .updatedAt)
+          if [ $(( $(date +%s) - $(date -d "$updated" +%s) )) -ge 86400 ]; then
+            gh issue comment "$number" --body "$body"
           else
-            git commit -m "chore: update F5 feed $(date -u +%FT%TZ)"
-            git push
+            echo "Issue #$number ya avisada en las últimas 24 h"
           fi
